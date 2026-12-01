@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="DirectLauncher%20por%20Pedro%20Miguel.png" alt="DirectLauncher por Pedro Miguel" width="100%" />
+  <img src="DirectLauncher%20android%20.png" alt="DirectLauncher Android" width="100%" />
 </p>
 
 Um launcher moderno, leve e otimizado para o Minecraft Java Edition (focado na versão 1.7.10 e projetos personalizados), desenvolvido em Java Swing e empacotado com um instalador profissional em Inno Setup.
