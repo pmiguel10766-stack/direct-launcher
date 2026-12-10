@@ -45,6 +45,7 @@ public class Main extends JFrame {
     // ===================== CONSTANTES =====================
     static final Path BASE = Path.of(System.getProperty("user.home"), ".directlauncher");
     static final Path CONFIG = BASE.resolve("config.json");
+    static final Path TOKENS = BASE.resolve("tokens.dat");
     static final String MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
     static final String ASSETS_URL = "https://resources.download.minecraft.net/";
     static final String FORGE_META = "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml";
@@ -55,6 +56,9 @@ public class Main extends JFrame {
     static final String AUTHLIB_LATEST = "https://authlib-injector.yushi.moe/artifact/latest.json";
     static final String FORM = "application/x-www-form-urlencoded";
     static final String JSON_T = "application/json";
+    /** Versões jogáveis de 1º de abril (IDs do launcher, conforme a Minecraft Wiki). */
+    static final Set<String> ABRIL_IDS = Set.of("26w14a", "25w14craftmine", "24w14potato", "23w13a_or_b",
+            "22w13oneblockatatime", "20w14infinite", "20w14\u221e", "3D Shareware v1.34", "1.RV-Pre1", "15w14a");
     static final String UA = "DirectLauncher/3.1 (launcher pessoal em Java)";
 
     static final String OSNAME = System.getProperty("os.name").toLowerCase();
@@ -234,6 +238,10 @@ public class Main extends JFrame {
         estilizarBotao(btnPainel, COR_SEC);
         JButton btnSkin = new JButton("Editar skin");
         estilizarBotao(btnSkin, COR_SEC);
+        JButton btnServ = new JButton("Servidor");
+        estilizarBotao(btnServ, COR_SEC);
+        btnServ.addActionListener(e -> abrirServidores());
+        dir.add(btnServ);
         dir.add(btnPainel);
         dir.add(btnSkin);
         dir.add(btnConta);
@@ -477,11 +485,12 @@ public class Main extends JFrame {
         d.setContentPane(raiz);
 
         JTextField txtNome = campo(editar != null ? editar.name : "");
-        JComboBox<String> cbLoader = new JComboBox<>(new String[]{"Vanilla", "Forge", "Fabric"});
+        JComboBox<String> cbLoader = new JComboBox<>(new String[]{"Vanilla", "Forge", "NeoForge", "Fabric", "Quilt"});
         if (editar != null) cbLoader.setSelectedItem(editar.loader);
         JCheckBox cR = chk("Release", cfgBool("release", true));
         JCheckBox cS = chk("Snapshot", cfgBool("snapshot", false));
         JCheckBox cA = chk("Antigas (Alpha/Beta)", cfgBool("antigas", false));
+        JCheckBox cAb = chk("1º de abril", cfgBool("abril", false));
         JList<Ver> lst = new JList<>();
         lst.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         lst.setBackground(COR_PAINEL);
@@ -522,7 +531,12 @@ public class Main extends JFrame {
             new Thread(() -> {
                 List<LV> lista = new ArrayList<>();
                 try {
-                    lista = "Fabric".equals(tipo) ? fabricVersoes(v.id()) : forgeVersoes(v.id());
+                    lista = switch (tipo) {
+                        case "Fabric" -> fabricVersoes(v.id());
+                        case "NeoForge" -> neoforgeVersoes(v.id());
+                        case "Quilt" -> quiltVersoes(v.id());
+                        default -> forgeVersoes(v.id());
+                    };
                 } catch (Exception e) {
                     status("erro ao listar versões do " + tipo + ": " + e.getMessage());
                 }
@@ -546,7 +560,7 @@ public class Main extends JFrame {
             String alvo = sel != null ? sel.id() : mcPre[0];
             DefaultListModel<Ver> mdl = new DefaultListModel<>();
             for (Ver v : todas) {
-                boolean ok = switch (v.type()) {
+                boolean ok = (cAb.isSelected() && ABRIL_IDS.contains(v.id())) || switch (v.type()) {
                     case "release" -> cR.isSelected();
                     case "snapshot" -> cS.isSelected();
                     default -> cA.isSelected();
@@ -577,7 +591,7 @@ public class Main extends JFrame {
             txtNome.setText(nomeUnico(nomeAuto(v.id(), (String) cbLoader.getSelectedItem()), editar));
             programatico[0] = false;
         };
-        for (JCheckBox c : new JCheckBox[]{cR, cS, cA}) c.addActionListener(e -> filtrarLista.run());
+        for (JCheckBox c : new JCheckBox[]{cR, cS, cA, cAb}) c.addActionListener(e -> filtrarLista.run());
         lst.addListSelectionListener(e -> { if (!e.getValueIsAdjusting()) { recarregarLoader.run(); sugerirNome.run(); } });
         cbLoader.addActionListener(e -> { recarregarLoader.run(); sugerirNome.run(); });
 
@@ -591,12 +605,13 @@ public class Main extends JFrame {
         filtros.add(cR);
         filtros.add(cS);
         filtros.add(cA);
+        filtros.add(cAb);
         filtros.setAlignmentX(Component.LEFT_ALIGNMENT);
         raiz.add(filtros);
         sp.setAlignmentX(Component.LEFT_ALIGNMENT);
         raiz.add(sp);
         raiz.add(Box.createRigidArea(new Dimension(0, 8)));
-        raiz.add(fila("Versão do Forge/Fabric:", cbLV));
+        raiz.add(fila("Versão do loader:", cbLV));
         raiz.add(Box.createRigidArea(new Dimension(0, 12)));
         JLabel adv = rotulo("Avançado (vazio = usar o global)");
         adv.setFont(new Font("Segoe UI", Font.BOLD, 12));
@@ -1088,16 +1103,66 @@ public class Main extends JFrame {
     }
 
     // ===================== CONFIG (arquivo) =====================
+    // ===================== TOKENS PROTEGIDOS (DPAPI do Windows) =====================
+    static final List<String> CHAVES_SEGREDO = List.of("ms_refresh", "ely_access", "ely_client");
+
+    /** Criptografa com DPAPI (só o usuário do Windows atual consegue ler). O texto entra por stdin em base64. */
+    static String dpapiCifrar(String texto) throws IOException, InterruptedException {
+        String script = "$t=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()));"
+                + "ConvertFrom-SecureString (ConvertTo-SecureString $t -AsPlainText -Force)";
+        return psRodar(script, Base64.getEncoder().encodeToString(texto.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    static String dpapiDecifrar(String cifrado) throws IOException, InterruptedException {
+        String script = "$s=[Console]::In.ReadToEnd().Trim();$sec=ConvertTo-SecureString $s;"
+                + "$p=[Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec));"
+                + "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($p))";
+        String b64 = psRodar(script, cifrado);
+        return new String(Base64.getDecoder().decode(b64), StandardCharsets.UTF_8);
+    }
+
+    private static String psRodar(String script, String entrada) throws IOException, InterruptedException {
+        Process p = new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try (OutputStream os = p.getOutputStream()) { os.write(entrada.getBytes(StandardCharsets.UTF_8)); }
+        String saida = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+        if (p.waitFor() != 0 || saida.isEmpty()) throw new IOException("PowerShell não conseguiu processar os tokens");
+        return saida;
+    }
+
+    /** Grava o config.json sem tokens; os tokens vão para tokens.dat, cifrados. Sem Windows, mantém no config como antes. */
+    private void gravarCfg() {
+        try {
+            Map<String, Object> pub = new LinkedHashMap<>();
+            Map<String, Object> sec = new LinkedHashMap<>();
+            synchronized (cfg) {
+                for (Map.Entry<String, Object> e : cfg.entrySet())
+                    (CHAVES_SEGREDO.contains(e.getKey()) ? sec : pub).put(e.getKey(), e.getValue());
+            }
+            if (sec.isEmpty()) {
+                Files.deleteIfExists(TOKENS);
+            } else if (OS.equals("windows")) {
+                try {
+                    Files.writeString(TOKENS, dpapiCifrar(Json.write(sec)));
+                } catch (Exception ex) {
+                    pub.putAll(sec); // se o PowerShell falhar, não perde o login
+                }
+            } else {
+                pub.putAll(sec);
+            }
+            Files.writeString(CONFIG, Json.write(pub));
+        } catch (IOException ignored) {}
+    }
+
+    /** Lê o config.json e, se existir, os tokens cifrados. Tokens antigos no config.json vão para o tokens.dat na próxima gravação. */
     private void lerConfig() {
         try {
             if (Files.exists(CONFIG)) cfg.putAll(map(Json.parse(Files.readString(CONFIG))));
         } catch (Exception ignored) {}
-    }
-
-    private void gravarCfg() {
         try {
-            synchronized (cfg) { Files.writeString(CONFIG, Json.write(cfg)); }
-        } catch (IOException ignored) {}
+            if (OS.equals("windows") && Files.exists(TOKENS))
+                cfg.putAll(map(Json.parse(dpapiDecifrar(Files.readString(TOKENS).trim()))));
+        } catch (Exception ignored) {}
     }
 
     private void salvarConfig() {
@@ -1696,6 +1761,8 @@ public class Main extends JFrame {
         String launchId = in.mc;
         if ("Fabric".equals(loader)) launchId = instalarFabric(in.mc, in.lver);
         else if ("Forge".equals(loader)) launchId = instalarForge(in.mc, in.lver, javaExe);
+        else if ("NeoForge".equals(loader)) launchId = instalarNeoForge(in.mc, in.lver, javaExe);
+        else if ("Quilt".equals(loader)) launchId = instalarQuilt(in.mc, in.lver);
 
         Map<String, Object> j = carregarMesclado(launchId);
         String vanillaId = j.get("_vanilla") != null ? str(j.get("_vanilla")) : launchId;
@@ -2594,6 +2661,9 @@ public class Main extends JFrame {
         } else if ("Fabric".equals(in.loader) && !in.lver.isEmpty()) {
             String f = acharFabric(in.mc, in.lver);
             if (f != null) launchId = f;
+        } else if ("NeoForge".equals(in.loader) && !in.lver.isEmpty()) {
+            String f = idPerfil(idNeo(in.mc, in.lver));
+            if (f != null) launchId = f;
         }
         Map<String, Object> j = carregarMesclado(launchId);
         List<Object[]> alvos = new ArrayList<>();
@@ -2645,6 +2715,11 @@ public class Main extends JFrame {
         } else if ("Fabric".equals(in.loader) && !in.lver.isEmpty()) {
             String id = acharFabric(in.mc, in.lver);
             if (id != null) { apagarArvore(vs.resolve(id), BASE); n++; }
+        }
+        if ("NeoForge".equals(in.loader) && !in.lver.isEmpty()) {
+            String id = idPerfil(idNeo(in.mc, in.lver));
+            if (id != null) { apagarArvore(vs.resolve(id), BASE); n++; }
+            Files.deleteIfExists(BASE.resolve("installers").resolve("neoforge-" + in.lver + "-installer.jar"));
         }
         if (Files.deleteIfExists(vs.resolve(in.mc).resolve(in.mc + ".json"))) n++;
         return "Instalação antiga removida (" + n + " item(ns)). Clique em JOGAR para instalar de novo.";
@@ -3170,6 +3245,10 @@ public class Main extends JFrame {
 
     /** Fechar o launcher: se o jogo está aberto, oferece um backup antes. */
     private void aoFechar() {
+        if (servProc != null && servProc.isAlive()) { // não deixa o servidor órfão
+            pararServidor();
+            try { servProc.waitFor(60, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        }
         if (jogoRodando() && atual != null && !"direct".equals(modo)) {
             Object[] ops = {"Fazer backup e fechar", "Fechar sem backup", "Cancelar"};
             int r = JOptionPane.showOptionDialog(this, "O jogo ainda está aberto.\nFazer backup dos mundos antes de fechar o launcher?",
@@ -3945,6 +4024,468 @@ public class Main extends JFrame {
 
         d.setSize(64 * SkinCanvas.ESC + 470, 64 * SkinCanvas.ESC + 90);
         d.setLocationRelativeTo(this);
+        d.setVisible(true);
+    }
+
+    // ===================== NEOFORGE / QUILT =====================
+    static final String NEO_META = "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml";
+    static final String NEO_INSTALLER = "https://maven.neoforged.net/releases/net/neoforged/neoforge/%1$s/neoforge-%1$s-installer.jar";
+    static final String QUILT_META = "https://meta.quiltmc.org/v3/versions/loader/";
+    private static List<String> neoMeta;
+
+    /** Prefixo das versões do NeoForge para um Minecraft: 1.21.1 -> "21.1.", 1.20.1 -> "47.1.". */
+    static String neoPrefixo(String mc) {
+        if (neoLegado(mc)) return "1.20.1-47.1.";  // no artefato forge, a versão vem com o nome do Minecraft na frente
+        String[] p = mc.split("\\.");
+        if (p.length < 2 || !"1".equals(p[0])) return null;
+        if (Integer.parseInt(p[1]) < 20) return null; // NeoForge só existe a partir de 1.20
+        return p[1] + "." + (p.length > 2 ? p[2] : "0") + ".";
+    }
+
+    /** NeoForge 1.20.1 (47.x) fica no artefato net.neoforged:forge; das demais versões, em net.neoforged:neoforge. */
+    static boolean neoLegado(String mc) { return "1.20.1".equals(mc); }
+
+    static String neoMetaUrl(String mc) {
+        return neoLegado(mc) ? "https://maven.neoforged.net/releases/net/neoforged/forge/maven-metadata.xml" : NEO_META;
+    }
+
+    static String neoInstallerUrl(String mc, String ver) {
+        return neoLegado(mc)
+                ? "https://maven.neoforged.net/releases/net/neoforged/forge/" + ver + "/forge-" + ver + "-installer.jar"
+                : String.format(NEO_INSTALLER, ver);
+    }
+
+    /** Id do perfil instalado: "neoforge-21.1.x" ou "1.20.1-forge-47.1.x" (formato do instalador antigo). */
+    static String idNeo(String mc, String ver) {
+        if (!neoLegado(mc)) return "neoforge-" + ver;
+        String base = ver.startsWith(mc + "-") ? ver.substring(mc.length() + 1) : ver;
+        return mc + "-forge-" + base;
+    }
+
+    private List<LV> neoforgeVersoes(String mc) throws Exception {
+        String pre = neoPrefixo(mc);
+        if (pre == null) return new ArrayList<>();
+        List<String> todas = new ArrayList<>();
+        Matcher mt = Pattern.compile("<version>([^<]+)</version>").matcher(getText(neoMetaUrl(mc)));
+        while (mt.find()) todas.add(mt.group(1));
+        List<LV> out = new ArrayList<>();
+        for (int i = todas.size() - 1; i >= 0; i--) {
+            String v = todas.get(i);
+            if (!v.startsWith(pre)) continue;
+            String rotulo = neoLegado(mc) ? v.substring(mc.length() + 1) : v;
+            out.add(new LV(v, rotulo + (out.isEmpty() ? "  (latest)" : "")));
+        }
+        return out;
+    }
+
+    private List<LV> quiltVersoes(String mc) throws Exception {
+        List<Object> arr = list(Json.parse(getText(QUILT_META + mc)));
+        List<LV> out = new ArrayList<>();
+        for (Object o : arr) {
+            String ver = str(map(map(o).get("loader")).get("version"));
+            out.add(new LV(ver, ver + (out.isEmpty() ? "  (latest)" : "")));
+        }
+        return out;
+    }
+
+    /** Id já instalado: a pasta versions/<id> com <id>.json dentro. */
+    private String idPerfil(String id) {
+        return Files.exists(BASE.resolve("versions").resolve(id).resolve(id + ".json")) ? id : null;
+    }
+
+    private String instalarNeoForge(String mc, String ver, String javaExe) throws Exception {
+        String ja = idPerfil(idNeo(mc, ver));
+        if (ja != null) return ja;
+        Path inst = BASE.resolve("installers").resolve("neoforge-" + ver + "-installer.jar");
+        status("baixando instalador do NeoForge " + ver + "...");
+        baixar(neoInstallerUrl(mc, ver), inst, null);
+        Path lp = BASE.resolve("launcher_profiles.json");
+        if (!Files.exists(lp)) Files.writeString(lp, "{\"profiles\":{},\"version\":3}");
+        status("instalando NeoForge (pode levar alguns minutos)...");
+        ProcessBuilder pb = new ProcessBuilder(javaExe, "-jar", inst.toAbsolutePath().toString(),
+                "--installClient", BASE.toAbsolutePath().toString());
+        pb.directory(BASE.toFile());
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(BASE.resolve("neoforge-installer-log.txt").toFile());
+        int code = pb.start().waitFor();
+        String achado = idPerfil(idNeo(mc, ver));
+        if (code != 0 || achado == null)
+            throw new IOException("O instalador do NeoForge falhou (código " + code + "). Veja neoforge-installer-log.txt");
+        return achado;
+    }
+
+    private String instalarQuilt(String mc, String ver) throws Exception {
+        status("baixando perfil do Quilt " + ver + "...");
+        String txt = getText(QUILT_META + mc + "/" + ver + "/profile/json");
+        String id = str(map(Json.parse(txt)).get("id"));
+        Path dir = BASE.resolve("versions").resolve(id);
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve(id + ".json"), txt);
+        return id;
+    }
+
+    // ===================== SERVIDOR LOCAL (Vanilla, server.jar oficial) =====================
+    private volatile Process servProc;
+    private volatile String servNome = "";
+    private final Set<String> servJogadores = ConcurrentHashMap.newKeySet();
+
+    static Path pastaServidor(String nome) { return BASE.resolve("servers").resolve(nome); }
+
+    List<Map<String, Object>> listaServidores() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (cfg.get("servers") instanceof List<?> l) for (Object o : l) out.add(map(o));
+        return out;
+    }
+
+    private void gravarServidores(List<Map<String, Object>> l) {
+        cfg.put("servers", new ArrayList<Object>(l));
+        gravarCfg();
+    }
+
+    boolean servidorLigado(String nome) {
+        Process p = servProc;
+        return p != null && p.isAlive() && nome.equals(servNome);
+    }
+
+    static String ipLocal() {
+        try {
+            for (java.net.NetworkInterface ni : Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
+                for (java.net.InetAddress ia : Collections.list(ni.getInetAddresses()))
+                    if (ia instanceof java.net.Inet4Address && !ia.isLoopbackAddress()) return ia.getHostAddress();
+            }
+        } catch (Exception ignored) {}
+        return "127.0.0.1";
+    }
+
+    /** Nome do jogador numa linha de log como "[12:00:00] [Server thread/INFO]: Nome joined the game". */
+    static String nomeEmLog(String l, String sufixo) {
+        int i = l.lastIndexOf("]: ");
+        int f = l.indexOf(sufixo, Math.max(0, i));
+        if (i < 0 || f < 0) return null;
+        return l.substring(i + 3, f).trim();
+    }
+
+    /** Pack format do jogo (client jar), copiado para o datapack. */
+    static Map<String, Object> packDoJogo(Path jar) {
+        try (ZipFile z = new ZipFile(jar.toFile())) {
+            ZipEntry e = z.getEntry("pack.mcmeta");
+            if (e == null) return null;
+            return map(map(Json.parse(new String(z.getInputStream(e).readAllBytes(), StandardCharsets.UTF_8))).get("pack"));
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /** Datapack opcional: regra de sono em 50% (só metade dos jogadores precisa dormir para pular a noite). */
+    static void criarDatapackSono(Path mundo, Map<String, Object> pack) throws IOException {
+        Map<String, Object> pm = new LinkedHashMap<>(pack == null ? Map.of("pack_format", 15) : pack);
+        pm.put("description", "DirectLauncher: regras do servidor");
+        Path dp = mundo.resolve("datapacks").resolve("dl-regras");
+        Files.createDirectories(dp.resolve("data").resolve("dl-regras").resolve("functions"));
+        Files.writeString(dp.resolve("pack.mcmeta"), Json.write(m("pack", pm)));
+        Files.writeString(dp.resolve("data").resolve("dl-regras").resolve("functions").resolve("load.mcfunction"),
+                "gamerule playersSleepingPercentage 50\n");
+        Object pf = pm.get("pack_format");
+        int formato = pf instanceof Number n ? n.intValue() : 48;
+        String pasta = formato >= 48 ? "function" : "functions";
+        Path tag = dp.resolve("data").resolve("minecraft").resolve("tags").resolve(pasta);
+        Files.createDirectories(tag);
+        Files.writeString(tag.resolve("load.json"), "{\"values\":[\"dl-regras:load\"]}");
+    }
+
+    private void criarServidorNoDisco(Map<String, Object> s, boolean sono) throws Exception {
+        String nome = str(s.get("name")), mc = str(s.get("mc"));
+        Path dir = pastaServidor(nome);
+        if (Files.exists(dir.resolve("server.properties"))) throw new IOException("Já existe um servidor com esse nome.");
+        Files.createDirectories(dir);
+        Map<String, Object> v = lerVersao(mc);
+        Map<String, Object> srv = map(map(v.get("downloads")).get("server"));
+        if (srv.get("url") == null) throw new IOException("A versão " + mc + " não tem servidor oficial.");
+        status("baixando o servidor " + mc + "...");
+        baixar(str(srv.get("url")), dir.resolve("server.jar"), str(srv.get("sha1")));
+        Files.writeString(dir.resolve("server.properties"),
+                "online-mode=" + s.get("online") + "\n"
+                        + "max-players=" + s.get("max") + "\n"
+                        + "motd=" + nome + "\n"
+                        + "server-port=25565\n"
+                        + "level-name=world\n"
+                        + (str(s.get("seed")).isEmpty() ? "" : "level-seed=" + s.get("seed") + "\n"));
+        Files.writeString(dir.resolve("eula.txt"), "eula=true\n");
+        if (sono) criarDatapackSono(dir.resolve("world"), packDoJogo(BASE.resolve("versions").resolve(mc).resolve(mc + ".jar")));
+    }
+
+    private void ligarServidor(Map<String, Object> s) throws Exception {
+        if (servProc != null && servProc.isAlive()) throw new IllegalStateException("Já há um servidor ligado: " + servNome);
+        String nome = str(s.get("name")), mc = str(s.get("mc"));
+        int ram = ((Number) s.getOrDefault("ram", 2048)).intValue();
+        Path dir = pastaServidor(nome);
+        Map<String, Object> v = lerVersao(mc);
+        int need = 8;
+        if (v.get("javaVersion") != null) need = ((Number) map(v.get("javaVersion")).get("majorVersion")).intValue();
+        String java = escolherJava(need, cfgStr("java", ""));
+        Path log = dir.resolve("logs").resolve("dl-servidor.log");
+        Files.createDirectories(log.getParent());
+        ProcessBuilder pb = new ProcessBuilder(java, "-Xmx" + ram + "M", "-jar", "server.jar", "nogui");
+        pb.directory(dir.toFile());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        servNome = nome;
+        servJogadores.clear();
+        servProc = p;
+        new Thread(() -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+                 BufferedWriter w = Files.newBufferedWriter(log, StandardCharsets.UTF_8,
+                         StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+                String l;
+                while ((l = r.readLine()) != null) {
+                    w.write(l);
+                    w.newLine();
+                    w.flush();
+                    if (l.contains(" joined the game")) {
+                        String j = nomeEmLog(l, " joined the game");
+                        if (j != null) servJogadores.add(j);
+                    } else if (l.contains(" left the game")) {
+                        String j = nomeEmLog(l, " left the game");
+                        if (j != null) servJogadores.remove(j);
+                    }
+                }
+            } catch (IOException ignored) {}
+            servJogadores.clear();
+            status("servidor " + nome + " desligado.");
+        }, "servidor-leitor").start();
+        status("servidor " + nome + " ligando em " + ipLocal() + ":25565");
+    }
+
+    private void pararServidor() {
+        Process p = servProc;
+        if (p == null || !p.isAlive()) return;
+        status("parando o servidor (salvando o mundo)...");
+        try {
+            p.getOutputStream().write("stop\n".getBytes(StandardCharsets.UTF_8));
+            p.getOutputStream().flush();
+        } catch (IOException ignored) {}
+        new Thread(() -> {
+            try {
+                if (!p.waitFor(90, TimeUnit.SECONDS)) p.destroy();
+            } catch (InterruptedException ignored) {}
+        }, "servidor-parar").start();
+    }
+
+    private void excluirServidor(Map<String, Object> s) throws IOException {
+        String nome = str(s.get("name"));
+        if (servidorLigado(nome)) throw new IOException("Pare o servidor antes de excluir.");
+        apagarArvore(pastaServidor(nome), BASE.resolve("servers"));
+        List<Map<String, Object>> l = listaServidores();
+        l.removeIf(x -> nome.equals(str(x.get("name"))));
+        gravarServidores(l);
+    }
+
+    private void abrirServidores() {
+        JDialog d = new JDialog(this, "Servidores", false);
+        JPanel raiz = new JPanel(new BorderLayout(12, 0));
+        raiz.setBackground(COR_BG);
+        raiz.setBorder(new EmptyBorder(14, 14, 14, 14));
+        d.setContentPane(raiz);
+
+        DefaultListModel<String> mdl = new DefaultListModel<>();
+        JList<String> lista = new JList<>(mdl);
+        lista.setBackground(COR_PAINEL);
+        lista.setForeground(COR_TEXTO);
+        lista.setSelectionBackground(COR_DESTAQUE);
+        lista.setSelectionForeground(Color.WHITE);
+        lista.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        lista.setFixedCellHeight(34);
+        JScrollPane sp = new JScrollPane(lista);
+        sp.setPreferredSize(new Dimension(230, 0));
+        raiz.add(sp, BorderLayout.WEST);
+
+        JLabel info = new JLabel("<html>Escolha um servidor, ou crie um novo.</html>");
+        info.setForeground(COR_TEXTO);
+        info.setFont(new Font("Segoe UI", Font.PLAIN, 14));
+        info.setVerticalAlignment(SwingConstants.TOP);
+        raiz.add(info, BorderLayout.CENTER);
+
+        JButton bCriar = new JButton("CRIAR SERVIDOR");
+        estilizarBotao(bCriar, COR_JOGAR);
+        JButton bLigar = new JButton("LIGAR");
+        estilizarBotao(bLigar, COR_DESTAQUE);
+        JButton bParar = new JButton("PARAR SERVIDOR");
+        estilizarBotao(bParar, COR_PARAR);
+        JButton bExcluir = new JButton("EXCLUIR");
+        estilizarBotao(bExcluir, COR_PARAR);
+        JButton bPasta = new JButton("ABRIR PASTA");
+        estilizarBotao(bPasta, COR_SEC);
+        JButton bFechar = new JButton("FECHAR");
+        estilizarBotao(bFechar, COR_SEC);
+        JPanel sul = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        sul.setOpaque(false);
+        for (JButton b : new JButton[]{bCriar, bLigar, bParar, bExcluir, bPasta, bFechar}) sul.add(b);
+        raiz.add(sul, BorderLayout.SOUTH);
+
+        Runnable recarregar = () -> {
+            String sel = lista.getSelectedValue();
+            mdl.clear();
+            for (Map<String, Object> s : listaServidores()) mdl.addElement(str(s.get("name")));
+            if (sel != null) lista.setSelectedValue(sel, true);
+        };
+        recarregar.run();
+
+        Runnable atualizarPainel = () -> {
+            Map<String, Object> s = selecionado(lista);
+            if (s == null) {
+                info.setText("<html>Escolha um servidor, ou crie um novo.</html>");
+                bLigar.setEnabled(false); bParar.setEnabled(false); bExcluir.setEnabled(false); bPasta.setEnabled(false);
+                return;
+            }
+            String nome = str(s.get("name"));
+            boolean ligado = servidorLigado(nome);
+            info.setText("<html><b style='font-size:16px'>" + esc(nome) + "</b><br><br>"
+                    + "Minecraft: " + esc(str(s.get("mc"))) + "<br>"
+                    + "Máximo de jogadores: " + s.get("max") + "<br>"
+                    + "Modo: " + ("true".equals(String.valueOf(s.get("online"))) ? "online (contas compradas)" : "offline (qualquer nome)") + "<br>"
+                    + "Datapack de sono: " + (Boolean.TRUE.equals(s.get("sono")) ? "sim" : "não") + "<br><br>"
+                    + "<b>Status:</b> " + (ligado ? "<span style='color:#27ae60'>LIGADO</span>" : "parado") + "<br>"
+                    + (ligado ? "<b>Endereço para amigos na mesma rede:</b> " + ipLocal() + ":25565<br>"
+                    + "<b>Jogadores online:</b> " + servJogadores.size() + " " + servJogadores + "<br>" : "")
+                    + "</html>");
+            bLigar.setEnabled(!ligado && (servProc == null || !servProc.isAlive()));
+            bParar.setEnabled(ligado);
+            bExcluir.setEnabled(!ligado);
+            bPasta.setEnabled(true);
+        };
+        lista.addListSelectionListener(e -> { if (!e.getValueIsAdjusting()) atualizarPainel.run(); });
+
+        javax.swing.Timer t = new javax.swing.Timer(1500, e -> atualizarPainel.run());
+        t.start();
+        d.addWindowListener(new WindowAdapter() {
+            @Override public void windowClosing(WindowEvent e) { t.stop(); d.dispose(); }
+        });
+
+        bCriar.addActionListener(e -> abrirCriarServidor(d, () -> { recarregar.run(); atualizarPainel.run(); }));
+        bLigar.addActionListener(e -> {
+            Map<String, Object> s = selecionado(lista);
+            if (s == null) return;
+            if (!"true".equals(String.valueOf(s.get("eulaOk")))) { aviso(d, "Aceite o EULA na criação do servidor."); return; }
+            try { ligarServidor(s); } catch (Exception ex) { aviso(d, "Não consegui ligar: " + ex.getMessage()); }
+            atualizarPainel.run();
+        });
+        bParar.addActionListener(e -> { pararServidor(); atualizarPainel.run(); });
+        bExcluir.addActionListener(e -> {
+            Map<String, Object> s = selecionado(lista);
+            if (s == null) return;
+            String nome = str(s.get("name"));
+            int r = JOptionPane.showConfirmDialog(d, "Excluir o servidor \"" + nome + "\"?\n\n"
+                    + "Isso apaga o mundo, as configurações e o server.jar desta pasta.\n"
+                    + "Esta ação não pode ser desfeita.", "Excluir servidor", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (r != JOptionPane.YES_OPTION) return;
+            try { excluirServidor(s); } catch (IOException ex) { aviso(d, ex.getMessage()); }
+            recarregar.run();
+            atualizarPainel.run();
+        });
+        bPasta.addActionListener(e -> {
+            Map<String, Object> s = selecionado(lista);
+            if (s != null) abrir(pastaServidor(str(s.get("name"))));
+        });
+        bFechar.addActionListener(e -> { t.stop(); d.dispose(); });
+
+        atualizarPainel.run();
+        d.setSize(860, 460);
+        d.setLocationRelativeTo(this);
+        d.setVisible(true);
+    }
+
+    private Map<String, Object> selecionado(JList<String> lista) {
+        String sel = lista.getSelectedValue();
+        if (sel == null) return null;
+        for (Map<String, Object> s : listaServidores()) if (sel.equals(str(s.get("name")))) return s;
+        return null;
+    }
+
+    private void abrirCriarServidor(JDialog pai, Runnable depois) {
+        if (todas.isEmpty()) { aviso(pai, "Aguarde a lista de versões carregar."); return; }
+        JDialog d = new JDialog(pai, "Criar servidor", true);
+        JPanel raiz = new JPanel();
+        raiz.setLayout(new BoxLayout(raiz, BoxLayout.Y_AXIS));
+        raiz.setBackground(COR_BG);
+        raiz.setBorder(new EmptyBorder(14, 14, 14, 14));
+        d.setContentPane(raiz);
+
+        JTextField txtNome = campo("Servidor " + (listaServidores().size() + 1));
+        JComboBox<Ver> cbVer = new JComboBox<>();
+        for (Ver v : todas) if ("release".equals(v.type())) cbVer.addItem(v);
+        JSpinner spMax = new JSpinner(new SpinnerNumberModel(10, 1, 100, 1));
+        JSpinner spRam = new JSpinner(new SpinnerNumberModel(2048, 1024, 16384, 256));
+        JTextField txtSeed = campo("");
+        txtSeed.setToolTipText("Vazio = seed aleatória");
+        JCheckBox cOnline = chk("Modo online (só contas Minecraft compradas). Recomendado.", true);
+        JCheckBox cSono = chk("Datapack com regra de sono em 50% (script de regras)", true);
+        JCheckBox cEula = chk("Li e aceito o EULA da Mojang (aka.ms/MinecraftEULA)", false);
+
+        raiz.add(fila("Nome do servidor:", txtNome));
+        raiz.add(Box.createRigidArea(new Dimension(0, 8)));
+        raiz.add(fila("Versão do Minecraft:", cbVer));
+        raiz.add(Box.createRigidArea(new Dimension(0, 8)));
+        raiz.add(fila("Máximo de jogadores:", spMax));
+        raiz.add(Box.createRigidArea(new Dimension(0, 8)));
+        raiz.add(fila("Memória (MB):", spRam));
+        raiz.add(Box.createRigidArea(new Dimension(0, 8)));
+        raiz.add(fila("Seed do mundo:", txtSeed));
+        raiz.add(Box.createRigidArea(new Dimension(0, 12)));
+        raiz.add(esquerda(cOnline));
+        raiz.add(esquerda(cSono));
+        raiz.add(esquerda(cEula));
+        JLabel aviso = nota("O mundo novo é criado na primeira vez que o servidor liga. Se desmarcar o modo online, "
+                + "qualquer pessoa com o endereço entra sem conta: use só na sua rede.");
+        raiz.add(Box.createRigidArea(new Dimension(0, 10)));
+        raiz.add(aviso);
+        raiz.add(Box.createVerticalGlue());
+
+        JButton bOk = new JButton("CRIAR SERVIDOR");
+        estilizarBotao(bOk, COR_JOGAR);
+        JButton bCancel = new JButton("CANCELAR");
+        estilizarBotao(bCancel, COR_SEC);
+        JPanel botoes = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        botoes.setOpaque(false);
+        botoes.add(bCancel);
+        botoes.add(bOk);
+        raiz.add(botoes);
+
+        bCancel.addActionListener(e -> d.dispose());
+        bOk.addActionListener(e -> {
+            String nome = txtNome.getText().trim();
+            if (!nome.matches("[\\w\\- ]{1,40}")) { aviso(d, "Nome inválido (letras, números, espaço, - e _)."); return; }
+            if (pastaServidor(nome).toFile().exists()) { aviso(d, "Já existe um servidor com esse nome."); return; }
+            if (!cEula.isSelected()) { aviso(d, "Você precisa aceitar o EULA para criar o servidor."); return; }
+            if (!cOnline.isSelected()) {
+                int c = JOptionPane.showConfirmDialog(d, "Modo offline: qualquer pessoa com o endereço entra sem conta.\nContinuar?",
+                        "Modo offline", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (c != JOptionPane.YES_OPTION) return;
+            }
+            Ver v = (Ver) cbVer.getSelectedItem();
+            if (v == null) { aviso(d, "Escolha a versão."); return; }
+            Map<String, Object> s = m("name", nome, "mc", v.id(), "max", spMax.getValue(), "ram", spRam.getValue(),
+                    "seed", txtSeed.getText().trim(), "online", cOnline.isSelected(), "sono", cSono.isSelected(), "eulaOk", true);
+            bOk.setEnabled(false);
+            new Thread(() -> {
+                try {
+                    criarServidorNoDisco(s, cSono.isSelected());
+                    List<Map<String, Object>> l = listaServidores();
+                    l.add(s);
+                    gravarServidores(l);
+                    status("servidor " + nome + " criado.");
+                    SwingUtilities.invokeLater(() -> { d.dispose(); depois.run(); });
+                } catch (Exception ex) {
+                    status("erro ao criar servidor: " + ex.getMessage());
+                    SwingUtilities.invokeLater(() -> aviso(d, "Não consegui criar: " + ex.getMessage()));
+                } finally {
+                    SwingUtilities.invokeLater(() -> bOk.setEnabled(true));
+                }
+            }).start();
+        });
+
+        d.setSize(560, 560);
+        d.setLocationRelativeTo(pai);
         d.setVisible(true);
     }
 
