@@ -4200,18 +4200,32 @@ public class Main extends JFrame {
         if (Files.exists(dir.resolve("server.properties"))) throw new IOException("Já existe um servidor com esse nome.");
         Files.createDirectories(dir);
         Map<String, Object> v = lerVersao(mc);
-        Map<String, Object> srv = map(map(v.get("downloads")).get("server"));
-        if (srv.get("url") == null) throw new IOException("A versão " + mc + " não tem servidor oficial.");
-        status("baixando o servidor " + mc + "...");
-        baixar(str(srv.get("url")), dir.resolve("server.jar"), str(srv.get("sha1")));
+        String loader = str(s.get("loader")), lver = str(s.get("lver"));
+        if (loader != null && !"Vanilla".equals(loader)) {
+            int need = 8;
+            if (v.get("javaVersion") != null) need = ((Number) map(v.get("javaVersion")).get("majorVersion")).intValue();
+            instalarLoaderServidor(dir, loader, mc, lver, escolherJava(need, cfgStr("java", "")));
+        } else {
+            Map<String, Object> srv = map(map(v.get("downloads")).get("server"));
+            if (srv.get("url") == null) throw new IOException("A versão " + mc + " não tem servidor oficial.");
+            status("baixando o servidor " + mc + "...");
+            baixar(str(srv.get("url")), dir.resolve("server.jar"), str(srv.get("sha1")));
+        }
         Files.writeString(dir.resolve("server.properties"),
                 "online-mode=" + s.get("online") + "\n"
                         + "max-players=" + s.get("max") + "\n"
                         + "motd=" + nome + "\n"
                         + "server-port=25565\n"
+                        + "gamemode=" + ("criativo".equals(s.get("modo")) ? "creative" : "survival") + "\n"
+                        + "hardcore=" + ("hardcore".equals(s.get("modo"))) + "\n"
+                        + "difficulty=" + ("hardcore".equals(s.get("modo")) ? "hard" : "normal") + "\n"
+                        + "enable-command-block=" + Boolean.TRUE.equals(s.get("comandos")) + "\n"
                         + "level-name=world\n"
                         + (str(s.get("seed")).isEmpty() ? "" : "level-seed=" + s.get("seed") + "\n"));
         Files.writeString(dir.resolve("eula.txt"), "eula=true\n");
+        List<String> nomesOps = new ArrayList<>();
+        if (s.get("ops") instanceof List<?> lo) for (Object o : lo) nomesOps.add(str(o));
+        gravarOps(dir, nomesOps, Boolean.TRUE.equals(s.get("online")));
         if (sono) criarDatapackSono(dir.resolve("world"), packDoJogo(BASE.resolve("versions").resolve(mc).resolve(mc + ".jar")));
     }
 
@@ -4226,7 +4240,11 @@ public class Main extends JFrame {
         String java = escolherJava(need, cfgStr("java", ""));
         Path log = dir.resolve("logs").resolve("dl-servidor.log");
         Files.createDirectories(log.getParent());
-        ProcessBuilder pb = new ProcessBuilder(java, "-Xmx" + ram + "M", "-jar", "server.jar", "nogui");
+        String loader = str(s.get("loader"));
+        List<String> cmd = (loader == null || "Vanilla".equals(loader))
+                ? List.of(java, "-Xmx" + ram + "M", "-jar", "server.jar", "nogui")
+                : comandoLoaderServidor(dir, loader, ram, java);
+        ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(dir.toFile());
         pb.redirectErrorStream(true);
         Process p = pb.start();
@@ -4320,7 +4338,9 @@ public class Main extends JFrame {
         estilizarBotao(bFechar, COR_SEC);
         JPanel sul = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         sul.setOpaque(false);
-        for (JButton b : new JButton[]{bCriar, bLigar, bParar, bExcluir, bPasta, bFechar}) sul.add(b);
+        JButton bMods = new JButton("ABRIR PASTA DE MODS");
+        estilizarBotao(bMods, COR_SEC);
+        for (JButton b : new JButton[]{bCriar, bLigar, bParar, bExcluir, bPasta, bMods, bFechar}) sul.add(b);
         raiz.add(sul, BorderLayout.SOUTH);
 
         Runnable recarregar = () -> {
@@ -4347,6 +4367,9 @@ public class Main extends JFrame {
                     + "Datapack de sono: " + (Boolean.TRUE.equals(s.get("sono")) ? "sim" : "não") + "<br><br>"
                     + "<b>Status:</b> " + (ligado ? "<span style='color:#27ae60'>LIGADO</span>" : "parado") + "<br>"
                     + (ligado ? "<b>Endereço para amigos na mesma rede:</b> " + ipLocal() + ":25565<br>"
+                    + "<span style='color:#95a5a6'>Se outro aparelho der \"connection timed out\": confira se o status está LIGADO, "
+                    + "se ambos estão no mesmo Wi-Fi (não na rede de visitantes), e se o Windows Defender Firewall libera o Java "
+                    + "(ao ligar, aceite o pedido de permissão ou libere Java na porta 25565).</span><br>"
                     + "<b>Jogadores online:</b> " + servJogadores.size() + " " + servJogadores + "<br>" : "")
                     + "</html>");
             bLigar.setEnabled(!ligado && (servProc == null || !servProc.isAlive()));
@@ -4367,6 +4390,15 @@ public class Main extends JFrame {
             Map<String, Object> s = selecionado(lista);
             if (s == null) return;
             if (!"true".equals(String.valueOf(s.get("eulaOk")))) { aviso(d, "Aceite o EULA na criação do servidor."); return; }
+            Path mods = pastaServidor(str(s.get("name"))).resolve("mods");
+            List<String> so = modsSoDeCliente(mods);
+            if (!so.isEmpty()) {
+                int r = JOptionPane.showConfirmDialog(d, "Estes mods parecem ser só de cliente e podem travar o servidor:\n"
+                                + String.join(", ", so) + "\n\nMover para a pasta mods_cliente e ligar?",
+                        "Mods de cliente", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (r != JOptionPane.YES_OPTION) return;
+                try { moverModsSoDeCliente(mods); } catch (IOException ex) { aviso(d, "Não consegui mover: " + ex.getMessage()); return; }
+            }
             try { ligarServidor(s); } catch (Exception ex) { aviso(d, "Não consegui ligar: " + ex.getMessage()); }
             atualizarPainel.run();
         });
@@ -4382,6 +4414,14 @@ public class Main extends JFrame {
             try { excluirServidor(s); } catch (IOException ex) { aviso(d, ex.getMessage()); }
             recarregar.run();
             atualizarPainel.run();
+        });
+        bMods.addActionListener(e -> {
+            Map<String, Object> s = selecionado(lista);
+            if (s == null) return;
+            Path mods = pastaServidor(str(s.get("name"))).resolve("mods");
+            try { Files.createDirectories(mods); } catch (IOException ex) { aviso(d, ex.getMessage()); return; }
+            abrir(mods);
+            status("coloque os .jar dos mods na pasta; mods só de cliente são avisados ao ligar.");
         });
         bPasta.addActionListener(e -> {
             Map<String, Object> s = selecionado(lista);
@@ -4421,10 +4461,42 @@ public class Main extends JFrame {
         JCheckBox cOnline = chk("Modo online (só contas Minecraft compradas). Recomendado.", true);
         JCheckBox cSono = chk("Datapack com regra de sono em 50% (script de regras)", true);
         JCheckBox cEula = chk("Li e aceito o EULA da Mojang (aka.ms/MinecraftEULA)", false);
+        JComboBox<String> cbModo = new JComboBox<>(new String[]{"Sobrevivência", "Criativo", "Hardcore (uma vida)"});
+        JCheckBox cCmd = chk("Permitir comandos (com aviso)", false);
+        JTextField txtOps = campo("");
+        txtOps.setToolTipText("Nomes separados por vírgula. Eles recebem nível 4 (OP completo).");
+        JComboBox<String> cbLoaderSv = new JComboBox<>(new String[]{"Vanilla", "Forge", "NeoForge"});
+        JComboBox<LV> cbLV = new JComboBox<>();
+        cbLV.setEnabled(false);
+        Runnable recarregarLV = () -> {
+            String tipo = (String) cbLoaderSv.getSelectedItem();
+            Ver v = (Ver) cbVer.getSelectedItem();
+            cbLV.removeAllItems();
+            if ("Vanilla".equals(tipo) || v == null) { cbLV.setEnabled(false); return; }
+            cbLV.setEnabled(true);
+            cbLV.addItem(new LV("", "carregando..."));
+            new Thread(() -> {
+                try {
+                    List<LV> l = "NeoForge".equals(tipo) ? neoforgeVersoes(v.id()) : forgeVersoes(v.id());
+                    SwingUtilities.invokeLater(() -> {
+                        cbLV.removeAllItems();
+                        for (LV x : l) cbLV.addItem(x);
+                    });
+                } catch (Exception ex) {
+                    status("erro ao listar versões do " + tipo + ": " + ex.getMessage());
+                }
+            }).start();
+        };
+        cbLoaderSv.addActionListener(e -> recarregarLV.run());
+        cbVer.addActionListener(e -> recarregarLV.run());
 
         raiz.add(fila("Nome do servidor:", txtNome));
         raiz.add(Box.createRigidArea(new Dimension(0, 8)));
         raiz.add(fila("Versão do Minecraft:", cbVer));
+        raiz.add(Box.createRigidArea(new Dimension(0, 8)));
+        raiz.add(fila("Tipo de servidor:", cbLoaderSv));
+        raiz.add(Box.createRigidArea(new Dimension(0, 8)));
+        raiz.add(fila("Versão do loader:", cbLV));
         raiz.add(Box.createRigidArea(new Dimension(0, 8)));
         raiz.add(fila("Máximo de jogadores:", spMax));
         raiz.add(Box.createRigidArea(new Dimension(0, 8)));
@@ -4434,6 +4506,11 @@ public class Main extends JFrame {
         raiz.add(Box.createRigidArea(new Dimension(0, 12)));
         raiz.add(esquerda(cOnline));
         raiz.add(esquerda(cSono));
+        raiz.add(fila("Modo de jogo:", cbModo));
+        raiz.add(Box.createRigidArea(new Dimension(0, 8)));
+        raiz.add(esquerda(cCmd));
+        raiz.add(fila("Operadores (OP):", txtOps));
+        raiz.add(nota("Nomes separados por vírgula. Eles podem usar qualquer comando. Só coloque quem você confia."));
         raiz.add(esquerda(cEula));
         JLabel aviso = nota("O mundo novo é criado na primeira vez que o servidor liga. Se desmarcar o modo online, "
                 + "qualquer pessoa com o endereço entra sem conta: use só na sua rede.");
@@ -4462,10 +4539,26 @@ public class Main extends JFrame {
                         "Modo offline", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
                 if (c != JOptionPane.YES_OPTION) return;
             }
+            if (cCmd.isSelected()) {
+                int c = JOptionPane.showConfirmDialog(d,
+                        "Comandos liberados (enable-command-block) permitem alterar o mundo, o tempo, o modo de jogo\n"
+                                + "e até dar itens. Só use se você confia em quem tem acesso.\n\nContinuar?",
+                        "Permitir comandos", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (c != JOptionPane.YES_OPTION) return;
+            }
             Ver v = (Ver) cbVer.getSelectedItem();
             if (v == null) { aviso(d, "Escolha a versão."); return; }
+            List<String> ops = new ArrayList<>();
+            for (String o : txtOps.getText().split("[,;\\s]+")) if (!o.isBlank()) ops.add(o.trim());
+            for (String o : ops) if (!o.matches("\\w{3,16}")) { aviso(d, "Nome de OP inválido: " + o); return; }
+            String modo = switch (cbModo.getSelectedIndex()) { case 1 -> "criativo"; case 2 -> "hardcore"; default -> "sobrevivencia"; };
+            String tipoSv = (String) cbLoaderSv.getSelectedItem();
+            LV lvSv = (LV) cbLV.getSelectedItem();
+            if (!"Vanilla".equals(tipoSv) && (lvSv == null || lvSv.id().isEmpty())) { aviso(d, "Escolha a versão do " + tipoSv + "."); return; }
             Map<String, Object> s = m("name", nome, "mc", v.id(), "max", spMax.getValue(), "ram", spRam.getValue(),
-                    "seed", txtSeed.getText().trim(), "online", cOnline.isSelected(), "sono", cSono.isSelected(), "eulaOk", true);
+                    "loader", tipoSv, "lver", "Vanilla".equals(tipoSv) ? "" : lvSv.id(),
+                    "seed", txtSeed.getText().trim(), "online", cOnline.isSelected(), "sono", cSono.isSelected(), "eulaOk", true,
+                    "modo", modo, "comandos", cCmd.isSelected(), "ops", ops);
             bOk.setEnabled(false);
             new Thread(() -> {
                 try {
@@ -4487,6 +4580,105 @@ public class Main extends JFrame {
         d.setSize(560, 560);
         d.setLocationRelativeTo(pai);
         d.setVisible(true);
+    }
+
+    // ===================== SERVIDOR: FORGE / NEOFORGE, MODS E AVISOS =====================
+    static final List<String> MODS_SO_CLIENTE = List.of("sodium", "iris", "oculus", "optifine", "minimap", "journeymap",
+            "xaero", "embeddium", "rubidium", "entityculling", "modmenu", "shaders");
+
+    /** Mods que costumam ser só de cliente (travam o servidor ou não fazem nada nele). */
+    static List<String> modsSoDeCliente(Path mods) {
+        List<String> r = new ArrayList<>();
+        for (Path j : jarsEm(mods)) {
+            String n = j.getFileName().toString().toLowerCase();
+            for (String k : MODS_SO_CLIENTE) if (n.contains(k)) { r.add(j.getFileName().toString()); break; }
+        }
+        return r;
+    }
+
+    static int moverModsSoDeCliente(Path mods) throws IOException {
+        Path destino = mods.resolveSibling("mods_cliente");
+        Files.createDirectories(destino);
+        int n = 0;
+        for (String nome : modsSoDeCliente(mods)) {
+            Files.move(mods.resolve(nome), destino.resolve(nome), StandardCopyOption.REPLACE_EXISTING);
+            n++;
+        }
+        return n;
+    }
+
+    /** Roda o instalador oficial do Forge ou NeoForge dentro da pasta do servidor (--installServer). */
+    private void instalarLoaderServidor(Path dir, String loader, String mc, String lver, String java) throws Exception {
+        String url, nomeArq;
+        if ("NeoForge".equals(loader)) {
+            url = neoInstallerUrl(mc, lver);
+            nomeArq = "neoforge-installer.jar";
+        } else {
+            url = "https://maven.minecraftforge.net/net/minecraftforge/forge/" + lver + "/forge-" + lver + "-installer.jar";
+            nomeArq = "forge-installer.jar";
+        }
+        Path inst = dir.resolve(nomeArq);
+        status("baixando instalador do " + loader + " " + lver + "...");
+        baixar(url, inst, null);
+        status("instalando " + loader + " no servidor (pode levar alguns minutos)...");
+        ProcessBuilder pb = new ProcessBuilder(java, "-jar", nomeArq, "--installServer");
+        pb.directory(dir.toFile());
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(dir.resolve("instalacao-" + loader.toLowerCase() + ".log").toFile());
+        int code = pb.start().waitFor();
+        if (code != 0)
+            throw new IOException("O instalador do " + loader + " falhou (código " + code + "). Veja instalacao-" + loader.toLowerCase() + ".log na pasta do servidor.");
+        Files.deleteIfExists(inst);
+    }
+
+    /** Comando para ligar Forge/NeoForge: usa o argfile de inicialização (versões novas) ou o jar universal (antigas). */
+    private List<String> comandoLoaderServidor(Path dir, String loader, int ram, String java) throws IOException {
+        String nomeArgs = OS.equals("windows") ? "win_args.txt" : "unix_args.txt";
+        Path argsFile = null;
+        Path libs = dir.resolve("libraries");
+        if (Files.isDirectory(libs))
+            try (var s = Files.walk(libs)) {
+                argsFile = s.filter(p -> p.getFileName().toString().equals(nomeArgs)).findFirst().orElse(null);
+            }
+        List<String> cmd = new ArrayList<>(List.of(java, "-Xmx" + ram + "M"));
+        if (argsFile != null) {
+            cmd.add("@" + argsFile.toAbsolutePath());
+        } else {
+            Path jar = null;
+            try (var s = Files.list(dir)) {
+                jar = s.filter(p -> { String n = p.getFileName().toString();
+                            return n.endsWith(".jar") && n.startsWith("forge-") && !n.contains("installer"); })
+                        .findFirst().orElse(null);
+            }
+            if (jar == null) throw new IOException("Não achei o arquivo de inicialização do " + loader + " no servidor. Recrie o servidor.");
+            cmd.add("-jar");
+            cmd.add(jar.getFileName().toString());
+        }
+        cmd.add("nogui");
+        return cmd;
+    }
+
+    // ===================== OPERADORES (OP) =====================
+    /** UUID oficial da conta (modo online). */
+    static String uuidMojang(String nome) throws Exception {
+        Resp r = http("GET", "https://api.mojang.com/users/profiles/minecraft/" + URLEncoder.encode(nome, StandardCharsets.UTF_8), null, null, null);
+        if (r.status() != 200) throw new IOException("Jogador \"" + nome + "\" não encontrado na Mojang (HTTP " + r.status() + ").");
+        String id = str(map(Json.parse(r.body())).get("id"));
+        return id.replaceFirst("(\\w{8})(\\w{4})(\\w{4})(\\w{4})(\\w{12})", "$1-$2-$3-$4-$5");
+    }
+
+    /** UUID do modo offline, igual ao que o servidor calcula. */
+    static String uuidOffline(String nome) {
+        return UUID.nameUUIDFromBytes(("OfflinePlayer:" + nome).getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    /** Grava ops.json (nível 4 = operador completo). Se não houver nomes, não cria o arquivo. */
+    static void gravarOps(Path dir, List<String> nomes, boolean online) throws Exception {
+        if (nomes.isEmpty()) return;
+        List<Object> l = new ArrayList<>();
+        for (String n : nomes)
+            l.add(m("uuid", online ? uuidMojang(n) : uuidOffline(n), "name", n, "level", 4, "bypassesPlayerLimit", false));
+        Files.writeString(dir.resolve("ops.json"), Json.write(l));
     }
 
     // ===================== BUSCAR MODS (Modrinth + link CurseForge) =====================
