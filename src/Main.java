@@ -23,6 +23,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.List;
@@ -43,7 +44,7 @@ import java.util.zip.ZipOutputStream;
 public class Main extends JFrame {
 
     // ===================== CONSTANTES =====================
-    static final Path BASE = Path.of(System.getProperty("user.home"), ".directlauncher");
+    static final Path BASE = resolverBase();
     static final Path CONFIG = BASE.resolve("config.json");
     static final Path TOKENS = BASE.resolve("tokens.dat");
     static final String MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -915,6 +916,9 @@ public class Main extends JFrame {
         bLista.addActionListener(e -> carregarManifesto());
         bVer.addActionListener(e -> verificarBibliotecas(atual));
         bPasta.addActionListener(e -> abrir(BASE));
+        JButton bMover = new JButton("MOVER DADOS PARA OUTRO DISCO");
+        estilizarBotao(bMover, COR_SEC);
+        bMover.addActionListener(e -> moverDados(d));
         bBkMundos.addActionListener(e -> executarBackup(d, true));
         bBkMods.addActionListener(e -> executarBackup(d, false));
         bBkPasta.addActionListener(e -> abrir(BASE.resolve("backups")));
@@ -929,6 +933,10 @@ public class Main extends JFrame {
         pMisc.add(larga(bVer));
         pMisc.add(Box.createRigidArea(new Dimension(0, 8)));
         pMisc.add(larga(bPasta));
+        pMisc.add(Box.createRigidArea(new Dimension(0, 8)));
+        pMisc.add(larga(bMover));
+        pMisc.add(nota("Pasta atual dos dados: " + BASE + ". Use para mover para um HDD/SSD com mais espaço (ex.: D:). "
+                + "Depois de mover, feche e abra o launcher."));
         pMisc.add(nota("A verificação confere o SHA1 das bibliotecas e do jogo base; arquivos corrompidos são apagados e baixados de novo no próximo Jogar."));
         pMisc.add(subtitulo("Backups"));
         pMisc.add(larga(bBkMundos));
@@ -4679,6 +4687,81 @@ public class Main extends JFrame {
         for (String n : nomes)
             l.add(m("uuid", online ? uuidMojang(n) : uuidOffline(n), "name", n, "level", 4, "bypassesPlayerLimit", false));
         Files.writeString(dir.resolve("ops.json"), Json.write(l));
+    }
+
+    // ===================== PASTA DE DADOS EM OUTRO DISCO =====================
+    /** Se existir o ponteiro (.directlauncher-local), a pasta de dados é a que ele indica; senão, a padrão. */
+    static Path resolverBase() {
+        Path ponteiro = Path.of(System.getProperty("user.home"), ".directlauncher-local");
+        try {
+            if (Files.isRegularFile(ponteiro)) {
+                String v = Files.readString(ponteiro, StandardCharsets.UTF_8).trim();
+                if (!v.isEmpty()) return Path.of(v);
+            }
+        } catch (Exception ignored) {}
+        return Path.of(System.getProperty("user.home"), ".directlauncher");
+    }
+
+    static void copiarArvore(Path origem, Path destino) throws IOException {
+        Files.walkFileTree(origem, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes a) throws IOException {
+                Files.createDirectories(destino.resolve(origem.relativize(d)));
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) throws IOException {
+                Files.copy(f, destino.resolve(origem.relativize(f)), StandardCopyOption.REPLACE_EXISTING);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private void moverDados(Component pai) {
+        if (jogoRodando() || (servProc != null && servProc.isAlive())) {
+            aviso(pai, "Feche o jogo e o servidor antes de mover a pasta de dados.");
+            return;
+        }
+        JFileChooser fc = new JFileChooser();
+        fc.setDialogTitle("Escolha a pasta no outro disco (ex.: D:\\)");
+        fc.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        if (fc.showOpenDialog(pai) != JFileChooser.APPROVE_OPTION) return;
+        try {
+            Path escolhida = fc.getSelectedFile().toPath().toAbsolutePath().normalize();
+            Path destino = escolhida.resolve("DirectLauncher-dados");
+            Path atual = BASE.toAbsolutePath().normalize();
+            if (destino.startsWith(atual) || atual.startsWith(destino)) {
+                aviso(pai, "Escolha uma pasta fora da pasta atual do launcher.");
+                return;
+            }
+            long usado = tamanho(atual);
+            long livre = Files.getFileStore(escolhida).getUsableSpace();
+            if (livre < usado + 500L * 1024 * 1024) {
+                aviso(pai, "Espaço insuficiente no destino: os dados ocupam " + fmtBytes(usado)
+                        + " e há " + fmtBytes(livre) + " livres (é preciso uns 500 MB a mais).");
+                return;
+            }
+            int c = JOptionPane.showConfirmDialog(pai, "Copiar " + fmtBytes(usado) + " para:\n" + destino
+                    + "\n\nNão use o launcher até terminar. Depois, feche e abra o DirectLauncher.\n"
+                    + "A pasta antiga não é apagada automaticamente.", "Mover dados", JOptionPane.YES_NO_OPTION);
+            if (c != JOptionPane.YES_OPTION) return;
+            gravarCfg();
+            status("copiando dados para " + destino + "...");
+            new Thread(() -> {
+                try {
+                    copiarArvore(atual, destino);
+                    Files.writeString(Path.of(System.getProperty("user.home"), ".directlauncher-local"),
+                            destino.toString(), StandardCharsets.UTF_8);
+                    status("dados copiados. Feche e abra o launcher.");
+                    SwingUtilities.invokeLater(() -> aviso(pai, "Pronto! Feche e abra o DirectLauncher para usar a nova pasta.\n\n"
+                            + "A pasta antiga continua em:\n" + atual + "\nVocê pode apagá-la depois de conferir."));
+                } catch (Exception ex) {
+                    status("erro ao mover: " + ex.getMessage());
+                    SwingUtilities.invokeLater(() -> aviso(pai, "Não consegui mover: " + ex.getMessage()));
+                }
+            }).start();
+        } catch (IOException ex) {
+            aviso(pai, "Não consegui verificar o disco: " + ex.getMessage());
+        }
     }
 
     // ===================== BUSCAR MODS (Modrinth + link CurseForge) =====================
